@@ -9,6 +9,7 @@
 #include <QDebug>
 #include <QStackedWidget>
 #include <QInputDialog>
+#include <QElapsedTimer>
 
 class BleScanner;
 class BleLink;
@@ -68,6 +69,12 @@ private:
     void onFireTimeout();
     void showOutcome(const QString &msg, const QString &colour = QString());
     void setStateColour(const QString &colour);
+    void logLine(const QString &line);
+    void endTrain();
+    void updatePicture();
+    void applyFiringTheme(bool on);
+    void fireRefused(const QString &why, bool fromButton);
+    QString faultText() const;
 
     Params m_p;
     Ui::MainWindow *ui;
@@ -83,10 +90,19 @@ private:
     bool    m_mvStale     = true;
     bool    m_outcomeHeld = false;   // holding a DONE/refused message visible
     QString m_stateColour;           // last colour pushed to lblState
+    QString m_faultReason;           // "VOLT TRIP" etc, from the FAULT line
+    QElapsedTimer m_backPressed;     // for double-Back to exit; invalid = none yet
+    bool    m_firePending = false;   // FIRE sent, no ACK/NAK/timeout yet
+    bool    m_simulated   = false;   // firmware reported WARN SIMULATED PLANT
+    bool    m_zap         = false;   // electrocuted picture + firing theme showing
+    bool    m_themeOn     = false;   // firing theme currently applied
+    QString m_baseSheet;             // the Instrument Light sheet from the .ui
+    QString m_pixKey;                // resource path currently on ui->pollo
 
     QTimer *m_mvWatchdog   = nullptr;
     QTimer *m_fireWatchdog = nullptr;
     QTimer *m_outcomeTimer = nullptr;
+    QTimer *m_zapTimer     = nullptr;
 
 protected:
     void keyPressEvent(QKeyEvent *e) override;

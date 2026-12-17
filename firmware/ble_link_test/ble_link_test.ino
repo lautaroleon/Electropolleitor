@@ -88,7 +88,8 @@ void setup() {
   BLEAdvertising *pAdv = BLEDevice::getAdvertising();
   pAdv->addServiceUUID(SERVICE_UUID);
   pAdv->setScanResponse(true);   // name goes here; adv packet is already full
-  pAdv->setMinPreferred(0x06);
+  // No setMinPreferred(0x06): it asks for a 7.5 ms interval, gains nothing,
+  // and adds fragility against the 500 ms supervision timeout (notes S5).
   BLEDevice::startAdvertising();
 
   Serial.println("[BLE] advertising as " DEVICE_NAME);

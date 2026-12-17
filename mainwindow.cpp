@@ -5,6 +5,7 @@
 #include "blelink.h"
 #include "scanpage.h"
 
+
 namespace {
 
 // The app's settle detector is a UI hint. MV arrives at 4 Hz, so two
@@ -23,7 +24,53 @@ constexpr int    kMvStaleMs   = 1500;
 // well past that, a message was dropped; recover rather than stick in Firing.
 constexpr int    kFireTimeoutMs = 4000;
 
+// FIRE -> ACK FIRE. One BLE round trip plus whatever MV lines are queued
+// ahead of it on the device (paced at 25 ms). Without this, a lost FIRE or a
+// firmware that never answers left "fire requested..." on screen for good.
+constexpr int    kFireAckTimeoutMs = 2000;
+
 constexpr int    kOutcomeHoldMs = 2500;
+
+constexpr int    kLogMaxRows       = 200;    // listLog is a session log, not a history
+
+// Voltage range, mirroring the firmware's V_MIN / V_MAX. The picture tracks
+// the acknowledged setpoint across this range in four even bands.
+constexpr double kVMin = 2.0;
+constexpr double kVMax = 45.0;
+
+// How long the electrocuted picture and firing theme stay up after a train
+// starts. The longest train is 7 x 70 + 6 x 200 = 1690 ms, so this always
+// outlasts it; the theme is also held for as long as the state is Firing.
+constexpr int    kZapMs = 3000;
+
+const char *pictureForVolts(double v)
+{
+    // happy -> normal -> asustado -> freaking, low to high.
+    static const char *const kBands[] = {
+        ":/happy.png", ":/normal.png", ":/asustado.png", ":/freaking.png" };
+    const double width = (kVMax - kVMin) / 4.0;          // 10.75 V per band
+    const int band = qBound(0, int((v - kVMin) / width), 3);
+    return kBands[band];
+}
+
+// Firing theme: appended to the .ui's Instrument Light sheet for kZapMs from
+// every train start, app or button. Later rules of equal specificity win,
+// which is why the id-qualified :disabled rules are repeated - otherwise the
+// base sheet's #activate:disabled would outrank the generic one here.
+// lblState keeps its own per-state colour; its widget sheet outranks this.
+const char *const kFiringSheet = R"(
+/* ---- firing theme ---- */
+QMainWindow, QStackedWidget, QWidget#centralwidget { background-color: #1f0a05; }
+QLabel            { color: #ffe3cc; }
+QLabel#lblStatus  { color: #f5a36b; }
+QPushButton       { color: #ffe3cc; background-color: #3a150a; border-color: #7a2e12; }
+QPushButton:disabled,
+QPushButton#activate:disabled,
+QPushButton#abort:disabled { color: #8a5a45; background-color: #2a0f07; border-color: #4a1d0e; }
+QListWidget       { color: #ffe3cc; background-color: #2a0f07; border-color: #7a2e12; }
+QLCDNumber        { border: 2px solid #ff6a00; }
+)";
+constexpr qint64 kBackExitWindowMs = 2000;   // second Back within this exits
 
 // Instrument Light state colours. Kept next to the state machine rather than
 // in the stylesheet because lblState's colour is a function of m_state, and
@@ -49,6 +96,10 @@ MainWindow::MainWindow(QWidget *parent)
     for (QLCDNumber *lcd : { ui->lcdpulses, ui->lcdduration, ui->lcdspacing,
                              ui->lcdsetvolt, ui->readvolt })
         lcd->setSegmentStyle(QLCDNumber::Flat);
+
+    // Fault and outcome messages run longer than one line at 22 pt on a
+    // phone. Without wrapping, the label widens the whole layout instead.
+    ui->lblState->setWordWrap(true);
 
     // Wrap the existing form as page 0. takeCentralWidget() detaches it
     // without destroying it, so every ui-> pointer stays valid.
@@ -96,6 +147,17 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_outcomeTimer, &QTimer::timeout, this, [this] {
         m_outcomeHeld = false;
         updateStateLabel();
+    });
+
+    // Captured once; applyFiringTheme() appends to it and restores it.
+    m_baseSheet = styleSheet();
+
+    m_zapTimer = new QTimer(this);
+    m_zapTimer->setSingleShot(true);
+    connect(m_zapTimer, &QTimer::timeout, this, [this] {
+        m_zap = false;
+        applyFiringTheme(m_state == State::Firing);
+        updatePicture();
     });
 
     setControlsEnabled(false);
@@ -195,6 +257,11 @@ void MainWindow::onLinkDisconnected()
     m_fireWatchdog->stop();
     m_inTolCount = 0;
     m_mvStale    = true;
+    m_faultReason.clear();      // GET ALL re-reports a latched fault on reconnect
+    m_firePending = false;
+    m_simulated   = false;
+    m_zap         = false;      // setState(Offline) below restores theme + picture
+    m_zapTimer->stop();
     setState(State::Offline);
 }
 
@@ -211,23 +278,25 @@ void MainWindow::setState(State s)
     if (m_state == s) return;
     m_state = s;
 
-    const char *pix = ":/normal.png";
-    switch (s) {
-    case State::Offline:  pix = ":/normal.png";      break;
-    case State::Settling: pix = ":/normal.png";      break;
-    case State::Armed:    pix = ":/happy.png";       break;
-    case State::Firing:   pix = ":/electrocuted.png"; break;
-    case State::Fault:    pix = ":/freaking.png";    break;
+    // Every train start - app FIRE, device button, or a PULSE for a train
+    // whose ACK was lost - comes through here, so this is the one place the
+    // electrocuted picture and firing theme are triggered.
+    if (s == State::Firing) {
+        m_zap = true;
+        m_zapTimer->start(kZapMs);
     }
-    ui->pollo->setPixmap(QPixmap(pix));
+    applyFiringTheme(m_zap || s == State::Firing);
+    updatePicture();
 
-    ui->activate->setEnabled(s == State::Armed);
+    // Not while a FIRE is unanswered: MV can bounce Armed -> Settling -> Armed
+    // before the ACK arrives, and that must not hand back a second tap.
+    ui->activate->setEnabled(s == State::Armed && !m_firePending);
     ui->abort->setEnabled(s == State::Firing);
 
-    // A fault or a new train outranks any held result message. Without this,
+    // A fault, a new train or a lost link outranks any held result message. Without this,
     // FAULT arriving inside the hold window changes the picture but leaves
     // the previous "done - N pulses" text on screen.
-    if (s == State::Fault || s == State::Firing) {
+    if (s == State::Fault || s == State::Firing || s == State::Offline) {
         m_outcomeHeld = false;
         m_outcomeTimer->stop();
     }
@@ -253,7 +322,8 @@ void MainWindow::updateStateLabel()
         colour = kColSettling;
         break;
     case State::Armed:
-        text   = tr("armed at %1 V").arg(m_p.volts, 0, 'f', 1);
+        text   = m_simulated ? tr("armed at %1 V (SIMULATED)").arg(m_p.volts, 0, 'f', 1)
+                             : tr("armed at %1 V").arg(m_p.volts, 0, 'f', 1);
         colour = kColArmed;
         break;
     case State::Firing:
@@ -261,7 +331,7 @@ void MainWindow::updateStateLabel()
         colour = kColFiring;
         break;
     case State::Fault:
-        text   = tr("regulator fault - check the supply and sense divider");
+        text   = faultText();
         colour = kColFault;
         break;
     }
@@ -284,6 +354,99 @@ void MainWindow::showOutcome(const QString &msg, const QString &colour)
     setStateColour(colour);          // empty keeps whatever the state set
     m_outcomeHeld = true;
     m_outcomeTimer->start(kOutcomeHoldMs);
+}
+
+// The three regulator faults mean different things at the bench, and all of
+// them are cleared the same way: the firmware restarts the loop on SET PV.
+QString MainWindow::faultText() const
+{
+    if (m_faultReason == QLatin1String("VOLT TRIP"))
+        return tr("overvoltage trip - output parked. Set voltage to clear");
+    if (m_faultReason == QLatin1String("VOLT RAIL"))
+        return tr("voltage unreachable on this supply. Set a lower voltage");
+    if (m_faultReason == QLatin1String("VOLT NOCONV"))
+        return tr("voltage won't settle - check sense divider. Set voltage to retry");
+    if (!m_faultReason.isEmpty())
+        return tr("fault: %1").arg(m_faultReason);
+    return tr("regulator fault - check the supply and sense divider");
+}
+
+void MainWindow::logLine(const QString &line)
+{
+    ui->listLog->addItem(line);
+    while (ui->listLog->count() > kLogMaxRows)
+        delete ui->listLog->takeItem(0);
+    ui->listLog->scrollToBottom();
+}
+
+// Every way out of a fire request - DONE, NAK FIRE, a watchdog - lands here.
+// A FAULT that arrived meanwhile outranks it: on an overvoltage trip the
+// firmware sends FAULT VOLT TRIP and then DONE ABORT, and dropping back to
+// Settling on the DONE would hide the fault and let the app re-arm.
+// One place decides the picture. Precedence: a train in progress (or just
+// started), then a fault, then the voltage band of the acknowledged setpoint.
+// The setpoint rather than MV: it is what the next train will deliver, and it
+// does not flicker across a band edge on ADC noise.
+void MainWindow::updatePicture()
+{
+    QString key;
+    if (m_zap || m_state == State::Firing) key = QStringLiteral(":/electrocuted.png");
+    else if (m_state == State::Fault)      key = QStringLiteral(":/freaking.png");
+    else                                   key = QLatin1String(pictureForVolts(m_p.volts));
+
+    if (key == m_pixKey) return;        // PNG decode is not free; MV arrives at 4 Hz
+    m_pixKey = key;
+    ui->pollo->setPixmap(QPixmap(key));
+}
+
+// Re-polishes the whole window, so only on a real change.
+void MainWindow::applyFiringTheme(bool on)
+{
+    if (on == m_themeOn) return;
+    m_themeOn = on;
+    setStyleSheet(on ? m_baseSheet + QLatin1String(kFiringSheet) : m_baseSheet);
+}
+
+// NAK FIRE <why> [BTN]. A refusal of the device button must not disturb a
+// FIRE the app itself has in flight, so it only reports.
+void MainWindow::fireRefused(const QString &why, bool fromButton)
+{
+    if (why == "BUSY") {
+        if (fromButton) return;         // button pressed mid-train; train carries on
+        // A train IS running - we missed its start. Treat it as one, so Abort
+        // is live and the DONE watchdog covers it.
+        m_firePending = false;
+        if (m_state != State::Fault) setState(State::Firing);
+        m_fireWatchdog->start(kFireTimeoutMs);
+        return;
+    }
+    if (why == "FAULT") {
+        // The device has a latched fault the app never heard about - its FAULT
+        // line was dropped. Go to Fault and ask for the reason.
+        if (!fromButton) endTrain();
+        setState(State::Fault);
+        m_link->send(QStringLiteral("GET ALL"));
+        return;
+    }
+    const QString reason =
+          why == "VOLT"  ? tr("voltage not settled")
+        : why == "PARAM" ? tr("parameters out of range")
+        : why == "CAL"   ? tr("device is in calibration mode")
+                         : (why.isEmpty() ? tr("?") : why);
+    if (!fromButton) endTrain();
+    if (m_state != State::Fault)
+        showOutcome(fromButton ? tr("button refused: %1").arg(reason)
+                               : tr("fire refused: %1").arg(reason),
+                    kColFault);
+}
+
+void MainWindow::endTrain()
+{
+    m_firePending = false;
+    m_fireWatchdog->stop();
+    m_inTolCount = 0;
+    if (m_state != State::Fault)
+        setState(State::Settling);
 }
 
 void MainWindow::refreshArming()
@@ -329,9 +492,12 @@ void MainWindow::onMvStale()
 
 void MainWindow::onFireTimeout()
 {
-    ui->listLog->addItem(tr("(no DONE - train result unknown)"));
-    m_inTolCount = 0;
-    setState(State::Settling);
+    // Firing means ACK FIRE arrived, so the train started and only its result
+    // is missing. Anything else means the request itself went unanswered.
+    logLine(m_state == State::Firing
+                ? tr("(no DONE - train result unknown)")
+                : tr("(no ACK FIRE - request not confirmed)"));
+    endTrain();
     showOutcome(tr("no reply from device"), kColFault);
 }
 
@@ -351,9 +517,12 @@ void MainWindow::onLineReceived(const QString &line)
 
     // "ACK FIRE" is two tokens; the parameter ACKs are three. Check it first.
     if (t[0] == "ACK" && t.value(1) == "FIRE") {
+        if (t.value(2) == "BTN")
+            ui->lblStatus->setText(tr("Fired from the device button"));
+        m_firePending = false;
         setState(State::Firing);
-        m_fireWatchdog->start(kFireTimeoutMs);
-        ui->listLog->addItem(line);
+        m_fireWatchdog->start(kFireTimeoutMs);   // now waiting for DONE
+        logLine(line);
         return;
     }
 
@@ -365,6 +534,14 @@ void MainWindow::onLineReceived(const QString &line)
         else if (t[1] == "PV") {
             m_p.volts = v;
             ui->lcdsetvolt->display(QString::number(v, 'f', 1));
+            updatePicture();
+            // The firmware restarts its loop and clears any latched fault on
+            // every accepted SET PV. Mirror that, or refreshArming() - which
+            // leaves Fault alone - keeps the app stuck in Fault forever.
+            if (m_state == State::Fault) {
+                m_faultReason.clear();
+                setState(State::Settling);
+            }
             // New target means not settled, whatever the last reading said.
             m_inTolCount = 0;
             refreshArming();
@@ -373,57 +550,117 @@ void MainWindow::onLineReceived(const QString &line)
         return;
     }
 
-    if (t[0] == "PULSE" && t.size() >= 3) {
+    // Firmware sends "PULSE 3/5". Accept "PULSE 3 5" as well.
+    if (t[0] == "PULSE" && t.size() >= 2) {
+        const QStringList pn = t[1].split('/');
+        const QString i = pn.value(0);
+        const QString n = pn.size() >= 2 ? pn.value(1) : t.value(2, tr("?"));
         m_fireWatchdog->start(kFireTimeoutMs);   // each pulse re-arms it
-        if (!m_outcomeHeld)
-            ui->lblState->setText(tr("pulse %1 of %2").arg(t[1], t[2]));
+        // A PULSE proves a train is running even if its ACK FIRE was lost.
+        m_firePending = false;
+        if (m_state != State::Firing && m_state != State::Fault)
+            setState(State::Firing);
+        if (!m_outcomeHeld && m_state == State::Firing)
+            ui->lblState->setText(tr("pulse %1 of %2").arg(i, n));
         return;
     }
 
+    // "DONE 5", or "DONE ABORT 2/5" - the count is how many pulses were
+    // actually delivered before the abort.
     if (t[0] == "DONE") {
-        m_fireWatchdog->stop();
-        ui->listLog->addItem(line);
-
+        logLine(line);
         const bool aborted = (t.value(1) == "ABORT");
-        m_inTolCount = 0;
-        setState(State::Settling);
-        if (aborted) ui->pollo->setPixmap(QPixmap(":/asustado.png"));
-        showOutcome(aborted ? tr("aborted")
-                            : tr("done - %1 pulses").arg(t.value(1)),
-                    aborted ? kColSettling : kColArmed);
-        return;
-    }
+        endTrain();
+        if (m_state == State::Fault) return;     // keep the fault on screen
 
-    if (t[0] == "FAULT") {
-        setState(State::Fault);
-        ui->listLog->addItem(line);
-        return;
-    }
-
-    if (t[0] == "NAK") {
-        ui->listLog->addItem(line);
-        if (t.value(1) == "FIRE") {
-            m_fireWatchdog->stop();
-            m_inTolCount = 0;
-            setState(State::Settling);
-            showOutcome(tr("fire refused: %1").arg(t.value(2, tr("?"))), kColFault);
+        if (aborted) {
+            const QStringList pn = t.value(2).split('/');
+            showOutcome(pn.size() == 2
+                            ? tr("aborted after %1 of %2 pulses").arg(pn[0], pn[1])
+                            : tr("aborted"),
+                        kColSettling);
         } else {
-            ui->lblStatus->setText(tr("Device rejected %1").arg(t.value(1)));
+            showOutcome(tr("done - %1 pulses").arg(t.value(1)), kColArmed);
         }
         return;
     }
 
-    ui->listLog->addItem(line);
+    if (t[0] == "FAULT") {
+        logLine(line);
+        m_faultReason = t.mid(1).join(' ');
+        if (m_state == State::Fault) updateStateLabel();   // reason may differ
+        else                         setState(State::Fault);
+        return;
+    }
+
+    if (t[0] == "NAK") {
+        logLine(line);
+        const QString what = t.value(1);
+        if (what == "FIRE") {
+            // "NAK FIRE VOLT" from the app's FIRE, "NAK FIRE VOLT BTN" from
+            // the device button.
+            fireRefused(t.value(2), t.value(3) == "BTN");
+        } else if (what == "ABORT") {
+            // Train finished before ABORT arrived; DONE already covers it.
+        } else if (what == "BUSY") {
+            ui->lblStatus->setText(tr("Parameters are locked while a train runs"));
+        } else if (what == "FULL") {
+            ui->lblStatus->setText(tr("Device busy - command dropped, try again"));
+        } else {
+            ui->lblStatus->setText(tr("Device rejected %1").arg(what));
+        }
+        return;
+    }
+
+    // e.g. "WARN SIMULATED PLANT - not for use" from a firmware built with
+    // SIMULATE_PLANT=1. Surface it where it will be seen, not just in the log.
+    if (t[0] == "WARN") {
+        logLine(line);
+        ui->lblStatus->setText(t.mid(1).join(' '));
+        if (line.contains(QLatin1String("SIMULATED"))) {
+            m_simulated = true;         // lblStatus gets overwritten; lblState keeps it
+            updateStateLabel();
+        }
+        return;
+    }
+
+    logLine(line);
 }
 
 void MainWindow::keyPressEvent(QKeyEvent *e)
 {
-    if (e->key() == Qt::Key_Back && m_stack->currentWidget() == m_scanPage) {
+    if (e->key() != Qt::Key_Back) {
+        QMainWindow::keyPressEvent(e);
+        return;
+    }
+
+    if (m_stack->currentWidget() == m_scanPage) {
         showMainPage();
         e->accept();
         return;
     }
-    QMainWindow::keyPressEvent(e);
+
+    // The device finishes a train whatever the app does (design notes S7
+    // item 6), but leaving now would hide its result. Swallow Back until DONE.
+    if (m_state == State::Firing) {
+        ui->lblStatus->setText(tr("Train running - wait for it to finish"));
+        e->accept();
+        return;
+    }
+
+    // Connected: one stray Back used to close the app and drop the link.
+    // Ask for a second press, the usual Android pattern.
+    if (m_link->isReady()) {
+        if (!m_backPressed.isValid() || m_backPressed.elapsed() > kBackExitWindowMs) {
+            m_backPressed.start();
+            ui->lblStatus->setText(tr("Press Back again to disconnect and exit"));
+            e->accept();
+            return;
+        }
+        m_link->disconnectFromDevice();
+    }
+
+    QMainWindow::keyPressEvent(e);   // ignored -> Android closes the activity
 }
 
 // ---------------------------------------------------------------- actions
@@ -434,6 +671,13 @@ void MainWindow::onActivateClicked()
 
     // The button is only enabled in Armed, and the firmware re-checks anyway.
     m_link->send(QStringLiteral("FIRE"));
+
+    // No double-tap while the request is in flight. m_firePending holds
+    // Activate off until ACK FIRE, NAK FIRE, a PULSE, the watchdog or a
+    // disconnect clears it - an MV-driven re-arm cannot bring it back early.
+    m_firePending = true;
+    ui->activate->setEnabled(false);
+    m_fireWatchdog->start(kFireAckTimeoutMs);
     if (!m_outcomeHeld) ui->lblState->setText(tr("fire requested..."));
 }
 
@@ -516,4 +760,4 @@ void MainWindow::on_pulsespacing_clicked()
 { askAndSend(tr("Spacing"), "ms", "PG", m_p.gapMs, 25, 200, 0); }
 
 void MainWindow::on_setvolt_clicked()
-{ askAndSend(tr("Voltage"), "V", "PV", m_p.volts, 2, 45, 1); }
+{ askAndSend(tr("Voltage"), "V", "PV", m_p.volts, kVMin, kVMax, 1); }

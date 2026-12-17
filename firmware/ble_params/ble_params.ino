@@ -23,6 +23,7 @@
  * No pulse train here. FIRE/ABORT are not implemented in this sketch.
  */
 
+#include <cmath>
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -38,9 +39,11 @@ String   txQ[TXQ_LEN];
 int      txHead = 0, txTail = 0;
 uint32_t lastTx = 0;
 
-// ---- voltage sense divider: 47k + 47k over 5.6k ----
+// ---- voltage sense divider: 150k over 10k, tap buffered by a follower ----
+// (Was 47k + 47k over 5.6k = 17.79.) Superseded by electroporator.ino; kept
+// in step so a bring-up flash still reads the real voltage.
 static const int    VSENSE_PIN   = A0;
-static const float  DIVIDER_GAIN = (47.0f + 47.0f + 5.6f) / 5.6f;   // 17.79
+static const float  DIVIDER_GAIN = (150.0f + 10.0f) / 10.0f;        // 16.0
 static const int    MV_PERIOD_MS = 250;                             // 4 Hz
 
 // ---- CALIBRATION ----------------------------------------------------------
@@ -287,6 +290,7 @@ void serviceRegulator() {
 
 template <typename T>
 bool clampSet(T &dst, float v, T lo, T hi) {
+  if (!std::isfinite(v)) return false;          // atof parses "nan", which passes any range check
   if (v < lo || v > hi) return false;      // reject rather than silently clamp
   dst = (T)v;
   return true;

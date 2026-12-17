@@ -39,7 +39,7 @@ re-creates the ground loop. Unplug the output, or use a USB isolator.
 | Function | Part | Notes |
 |---|---|---|
 | 5 V rail | Recom R-78HB5.0-0.5 | 9-72 Vin, SIP-3, 78xx-compatible footprint |
-| Regulator | LM317HV | TO-220; headroom is marginal at 45 V (see below) |
+| Regulator | LM317HV | TO-220; 45 V max from the 48 V supply (see below) |
 | Gating relay | Panasonic **AGN2004H** | single-side-stable, fails open |
 | Polarity | manual DPDT switch | flips once per session; legacy behaviour |
 | Sink transistor | 2N5551 (TO-92, 160 V) | BJT not MOSFET - see below |
@@ -107,7 +107,8 @@ of a DAC chip.
 
 **Boot safety**: the pull-up sits *before* the filter's series resistor, so a
 high-Z GPIO charges the filter to 3.3 V, demanding 10 mA against 5.26 mA
-available. The transistor saturates, V_ADJ pins to 0, output parks at 1.25 V.
+available. The transistor saturates, V_ADJ pins near 0, output parks at its
+floor (about 1.9 V on the V1 board - see *V1 board as built*).
 Deliberately past the edge of range so tolerances cannot walk it back.
 
 **Do not add** an ADJ bypass capacitor - standard LM317 practice, but it fights
@@ -124,9 +125,74 @@ dissipation 57 mW at half-scale, ripple gain R2/R_sense = 25, resolution
 
 ### Sense divider
 
-Two 47k in series over 5.6k. Ratio 17.79, so 45 V reads 2.53 V - top of the
-ESP32-S3's usable linear range at 12 dB attenuation. 100 nF at the tap, 1k
-series into the pin, plus a clamp.
+V1 board: `Vout --75k--75k--+--10k-- GND` (R6, R2, R3, 100 nF across R3), the
+tap buffered by U3B (MCP6002 on 3V3) and fed to A0 through R1 = 10k. Ratio
+**16.0**: 45 V reads 2.81 V, 2 V reads 125 mV, one ADC count is ~13 mV at the
+output. With the follower on 3V3 the pin cannot be driven past its rating.
+
+The control loop is: PWM duty is the actuator, this divider is the readback.
+Firmware sets a duty, reads the divider, trims the duty.
+
+The S3's calibrated range at 12 dB ends near 3.1 V, i.e. ~49.6 V at the
+output. Above that the ADC saturates. A saturated reading is still above
+`V_TRIP`, so the trip fires - but only if `V_TRIP` itself sits below the
+ceiling. A `static_assert` refuses to compile otherwise. `V_TRIP` is 47 V,
+2 V above the 45 V maximum.
+
+- The feed-forward jump aims 5 % short (`FF_AIM`) and the integrator closes
+  from below, so an uncalibrated set path that reads high does not carry a
+  45 V step over the trip. On a downward step the same rule makes the output
+  dip a few percent under the new target before it settles.
+- Inside the 1 % settle band the loop keeps trimming to a 50 mV deadband, so
+  approaching from below does not leave it parked 0.8 % low.
+- At the low end the ADC's own offset, times 16, is a visible fraction of a
+  2 V setpoint. `VSENSE_OFFSET` is what corrects it.
+
+### V1 board as built (Electroporator_V1.SchDoc)
+
+Values differ from the derivation above; these are the ones the firmware's
+nominal calibration is computed from.
+
+| Part | Value | Role |
+|---|---|---|
+| R5 | 240R | 1.25 V / 240 = 5.21 mA programming current |
+| R9 | 9k1, 1/2 W | ADJ to GND. Dissipates 0.21 W at 45 V out - continuously, not per pulse |
+| R12 | 100R | sink sense: I_sink = V(+) / 100 |
+| R8 / R13 | 39k / 10k | PWM divider: V(+) = 3.3 V x D x 0.204 |
+| C5, C2, C3 | 1 uF each | three lags of 8, 10 and 9 ms (R8\|\|R13, R10, R9) |
+| R7 | 10k to 3V3 | holds PWM high while the pin floats: output at the floor |
+| Q2, U3A | 2N5551, MCP6002 | sink transistor and its servo |
+| Q1, R14, R15 | 2N3904, 5k, 47k | relay driver; R15 keeps it off at boot |
+| K1, R4, D2 | AGN2004H, 15R, 1N4148 | 145 ohm coil, about 30 mA |
+| J4, R16, R17, C6 | 3.5 mm jack, 1k5, 1k, 100 nF | pedal, active low |
+
+Derived:
+
+```
+I_sink = 6.735 mA x D
+V_OUT  = 1.25 + 9100 x (5.26 mA - I_sink) = 49.1 - 61.3 x D
+45 V at D = 0.067      sink saturates at D = 0.78
+floor  = 1.25 + V_emitter (0.55) + V_CE(sat) (0.1) = about 1.9 V
+```
+
+Consequences and open points:
+
+- **Floor about 1.9 V.** The 2 V minimum is reachable with roughly 0.1 V to
+  spare. `CAL D 1.0` shows the real floor. The LM317HV's minimum load (3.5 mA
+  typical, 12 mA worst case, against 5.5 mA here) can also lift the low end
+  on an unlucky part.
+- **Three lags, not one.** 100 ms of integrator hold is ~11 time constants.
+  The host model uses all three, and the loop settles in 150-310 ms with the
+  set-path gain off by +-7 % and the capacitors off by +-50 %.
+- **45 V from 48 V** leaves 3 V for the LM317HV. Open-circuit that is
+  enough; under a heavy pulse load on a supply at the low end of its
+  tolerance the top few hundred mV can sag.
+- **R14 = 5k gives 0.5 mA of base drive for 30 mA of coil** - a forced gain
+  of 60. A typical 2N3904 saturates; a minimum-gain one would leave about
+  3.6 V on a 4.5 V coil. 1k removes the doubt.
+- **R9** needs to be a genuine 1/2 W part; a standard 0805 is 1/8 W.
+- **Pedal jack**: inserting the plug can short tip to sleeve for a moment.
+  The 150 ms hold rejects a quick insertion, not a slow one.
 
 ### Correction made mid-design
 
@@ -141,7 +207,12 @@ the LM317's minimum load alone and cuts the ADJ pin's parasitic error from
 
 ## 3. Open hardware issues
 
-### LM317HV headroom at 45 V
+### LM317HV headroom at 45-48 V
+
+The V1 board runs from a 48 V supply, so the firmware maximum is 45 V
+(`V_MAX`). 48 V out needs the supply trimmed to 51-52 V as below; raise
+`V_MAX` and `V_TRIP` together if that is done. Firmware reports an
+unreachable setpoint as `FAULT VOLT RAIL`.
 
 Dropout is 1.8-2.0 V typical, 2.5 V worst case. From 48.0 V that caps output
 at ~45.5 V best case, and 45 V needs all of it. Add supply tolerance (a "48 V"
@@ -306,7 +377,7 @@ Newline-terminated ASCII. Debuggable from nRF Connect.
 | app -> mcu | `SET NP 5` | pulse count |
 | app -> mcu | `SET PW 50` | pulse width, ms |
 | app -> mcu | `SET PG 120` | gap, ms |
-| app -> mcu | `SET PV 45.0` | voltage setpoint |
+| app -> mcu | `SET PV 45.0` | voltage setpoint, 2 - 45 V |
 | app -> mcu | `GET ALL` | resend all current values |
 | app -> mcu | `FIRE` | run train with current parameters |
 | app -> mcu | `ABORT` | stop mid-train |
@@ -314,7 +385,11 @@ Newline-terminated ASCII. Debuggable from nRF Connect.
 | mcu -> app | `NAK NP` | rejected (out of range) |
 | mcu -> app | `NAK BUSY` | rejected (train running) |
 | mcu -> app | `ACK FIRE` | train starting |
-| mcu -> app | `NAK FIRE BUSY` / `NAK FIRE VOLT` | refused, with reason |
+| mcu -> app | `NAK FIRE BUSY` / `VOLT` / `FAULT` / `PARAM` / `CAL` | refused, with reason |
+| app -> mcu | `CAL D 0.10` / `CAL OFF` | calibration mode: loop frozen, duty set directly / back to closed loop |
+| mcu -> app | `NAK ABORT IDLE` | no train to abort |
+| mcu -> app | `ACK FIRE BTN` / `NAK FIRE <why> BTN` | fire button pressed; same checks and train as `FIRE` |
+| mcu -> app | `FAULT VOLT TRIP` / `RAIL` / `NOCONV` | regulator fault, latched until `SET PV`, re-sent by `GET ALL` |
 | mcu -> app | `PULSE 3/5` | progress |
 | mcu -> app | `DONE 5` / `DONE ABORT` | train finished |
 | mcu -> app | `MV 44.83` | measured volts, streamed at 4 Hz |
@@ -358,6 +433,12 @@ at 25 ms, above the 45-50 ms connection interval.
 (BLE callback, `loop()`, `pulseTask`), and a plain head/tail ring races between
 them. `xQueueSend` with a 0 timeout drops rather than blocks.
 
+**Parsing runs in `loop()`, not the BLE callback** (`electroporator.ino`). The
+callback only frames bytes into lines and pushes them onto an RX queue. That
+keeps every read and write of the parameters, the regulator state and the
+train flags on core 1, and it is why `loop()` sleeps 1 ms rather than 5 -
+the sleep is now added to command latency, ABORT included.
+
 ### Pulse timing
 
 ```cpp
@@ -380,6 +461,16 @@ cannot change the width halfway through. Firmware also refuses `SET` while
 running.
 
 **Gate pin**: `D2`. Avoid strapping pins (GPIO0/3/45/46).
+
+**Fire button**: `D4` (GPIO7), momentary to GND, `INPUT_PULLUP`. Polled from
+`loop()` every ~1 ms; it must read pressed for 150 ms (trains are minutes
+apart, so the latency is free); fires on the press edge only, so a
+held button gives one train. It is armed only after it has been seen released,
+so a button held, stuck or shorted at power-up cannot start a train. It calls
+the same `handleFire()` as the app's `FIRE`, so every refusal applies (busy,
+not settled, fault, parameters). Replies carry a ` BTN` suffix so the app can
+say where the train came from. A press mid-train is refused (`NAK FIRE BUSY
+BTN`), not treated as an abort.
 
 ### Safety
 
@@ -440,7 +531,7 @@ btnConnect -> scan page -> filtered device list -> tap
   -> back to main page -> GET ALL -> LCDs populate
 ```
 
-`onLinkReady` delays `GET ALL` by 300 ms so it does not race the in-flight CCCD
+`onLinkReady` delays `GET ALL` by 100 ms so it does not race the in-flight CCCD
 write. A 12 s watchdog covers a connection that never completes.
 
 ### Qt/Android gotchas encountered
@@ -533,7 +624,7 @@ after several rounds spent on a wrong notify-congestion theory.
 **App**
 - [ ] Separate display for voltage setpoint vs measured (commanded vs actual
       is the first indicator of bad electrode contact)
-- [ ] Restore the disconnect branch on `btnConnect`
+- [x] Restore the disconnect branch on `btnConnect`
 - [ ] Consider a full-screen numeric keypad instead of `QInputDialog`
 
 **Validation**
